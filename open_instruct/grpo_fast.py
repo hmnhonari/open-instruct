@@ -243,8 +243,12 @@ class Args:
     """the higher clip range. Sometimes we want this to be higher, see DAPO (https://arxiv.org/abs/2503.14476)"""
     tv_cliprange: float | None = None
     """tv cliprange"""
+    advantage_realignment: bool = False
+    """Whether to realign advantages during training"""
     truncated_importance_sampling_ratio_cap: float = 0.0
     """The maximum cap for truncated importance sampling ratio (0 means disabled)"""
+    c_bar: float = 1.0
+    """Clamp threshold for per-response logprob ratio c used in advantage adjustment (0 means no clamping)"""
     inflight_updates: bool = False
     """Enable immediate stopping of request processing when should_stop is set, allowing for quick pausing and resumption"""
     kl_estimator: Literal["kl1", "kl2", "kl3", "kl4"] = "kl3"
@@ -382,7 +386,7 @@ class Args:
     """The wandb's project name"""
     wandb_entity: str | None = None
     """The entity (team) of wandb's project"""
-    push_to_hub: bool = True
+    push_to_hub: bool = False
     """Whether to upload the saved model to huggingface"""
     hf_entity: str | None = None
     """The user or org name of the model repository from the Hugging Face Hub"""
@@ -1070,6 +1074,7 @@ class PolicyTrainerRayProcess(RayProcess):
         collated_vllm_logprobs,
         pad_token_id: int,
         num_mini_batches: int,
+        scores_per_prompt=None,
     ):
         args = self.args
         to_device_inplace(collated_query_responses, self.device)
@@ -1151,6 +1156,110 @@ class PolicyTrainerRayProcess(RayProcess):
                         torch.cuda.empty_cache()
 
         local_step = 0
+
+        if args.advantage_realignment and scores_per_prompt is not None:
+            print("Performing advantage realignment using logprob ratios...")
+            with torch.no_grad(), Timer("Advantage adjustment via logprob ratios", noop=self.rank != 0):
+                num_samples = args.num_samples_per_prompt_rollout
+                scores_per_prompt_dev = scores_per_prompt.to(self.device)
+                scores_flat = scores_per_prompt_dev.flatten()  # (total_responses,)
+                v_per_prompt = scores_per_prompt_dev.mean(dim=-1)  # (num_prompts,)
+                max_resp_idx = int(scores_flat.shape[0])
+
+                # Compute local logprobs (reuse if already computed for old_logprobs)
+                if local_old_logprobs is not None:
+                    adj_local_logprobs = local_old_logprobs
+                else:
+                    adj_local_logprobs, _ = self.compute_logprobs(
+                        self.model,
+                        collated_query_responses,
+                        collated_tool_masks,
+                        collated_attention_masks,
+                        collated_position_ids,
+                        collated_response_masks,
+                        pad_token_id,
+                        use_grad=False,
+                        return_entropy=False,
+                    )
+
+                # Accumulate per-response log-ratio sum: c_k = exp(sum(local_lp - vllm_lp)) over tokens of response k
+                response_c_sum = torch.zeros(max_resp_idx + 1, device=self.device)
+
+                for i in range(len(collated_query_responses)):
+                    local_lp = adj_local_logprobs[i]  # (batch, seq-1)
+                    vllm_lp = collated_vllm_logprobs[i][:, 1:]  # (batch, seq-1)
+                    resp_mask = collated_response_masks[i][:, 1:]  # (batch, seq-1)
+
+                    # Apply tool masking if needed
+                    if args.mask_tool_use and args.tool_use:
+                        valid_mask = resp_mask.bool() & collated_tool_masks[i][:, 1:].bool()
+                    else:
+                        valid_mask = resp_mask.bool()
+
+                    vllm_lp = torch.nan_to_num(vllm_lp, nan=INVALID_LOGPROB)
+                    vllm_lp = torch.masked_fill(vllm_lp, ~valid_mask, INVALID_LOGPROB)
+
+                    # Valid tokens: in response, and both logprobs are valid
+                    token_valid = valid_mask & (local_lp != INVALID_LOGPROB) & (vllm_lp != INVALID_LOGPROB)
+                    resp_indices = resp_mask.long()
+                    token_valid = token_valid & (resp_indices > 0) & (resp_indices <= max_resp_idx)
+
+                    if token_valid.any():
+                        valid_indices = resp_indices[token_valid]
+                        logprob_diff = local_lp[token_valid] - vllm_lp[token_valid]
+                        response_c_sum.scatter_add_(0, valid_indices, logprob_diff)
+
+                # Product of per-token ratios: c = exp(sum of log-ratios)
+                valid_responses = response_c_sum != 0
+                response_c = torch.exp(response_c_sum)
+
+                # Truncate the product ratio by c_bar threshold
+                if args.c_bar > 0:
+                    response_c = response_c.clamp(-torch.inf, args.c_bar)
+
+                # Compute r_m = c * (r - v) per response, then v_m = mean(r_m) per prompt
+                prompt_indices = torch.arange(max_resp_idx, device=self.device) // num_samples
+                prompt_indices = prompt_indices.clamp(max=v_per_prompt.shape[0] - 1)
+
+                c_per_resp = response_c[1 : max_resp_idx + 1]  # 1-indexed -> 0-indexed
+                c_valid = valid_responses[1 : max_resp_idx + 1]
+                r = scores_flat[:max_resp_idx]
+                v = v_per_prompt[prompt_indices]
+
+                r_m = c_per_resp * (r - v)
+                r_m[~c_valid] = 0.0
+
+                # v_m per prompt = mean of r_m over responses belonging to each prompt
+                v_m = torch.zeros_like(v_per_prompt)
+                v_m_count = torch.zeros_like(v_per_prompt)
+                v_m.scatter_add_(0, prompt_indices[c_valid], r_m[c_valid])
+                v_m_count.scatter_add_(0, prompt_indices[c_valid], torch.ones_like(r_m[c_valid]))
+                valid_prompts = v_m_count > 0
+                v_m[valid_prompts] /= v_m_count[valid_prompts]
+
+                # v_new = v + v_m
+                v_new = v_per_prompt + v_m
+
+                # Recompute advantages with v_new
+                std_per_prompt = scores_per_prompt_dev.std(dim=-1)
+                v_new_per_resp = v_new[prompt_indices]
+                if args.advantage_normalization_type == "standard":
+                    std_per_resp = std_per_prompt[prompt_indices]
+                    new_advantages_flat = (r - v_new_per_resp) / (std_per_resp + 1e-8)
+                else:  # centered
+                    new_advantages_flat = r - v_new_per_resp
+
+                # Update collated_advantages via lookup table (index 0 -> 0.0 for padding)
+                adv_lookup = torch.zeros(max_resp_idx + 1, device=self.device)
+                adv_lookup[1 : max_resp_idx + 1] = new_advantages_flat
+
+                for i in range(len(collated_advantages)):
+                    resp_mask_long = collated_response_masks[i].long().clamp(0, max_resp_idx)
+                    collated_advantages[i] = adv_lookup[resp_mask_long]
+
+                del adj_local_logprobs
+                torch.cuda.empty_cache()
+
         # Do multiple epochs of training on on-policy data (PPO-style), with a fresh random shuffle in each epoch
         with Timer("[Training Processes] Loss calculation", noop=self.rank != 0):
             kl1_stats = torch.zeros(len(collated_query_responses))
@@ -2069,6 +2178,7 @@ def data_preparation_thread(
                         "prompt_lengths": [],
                         "response_lengths": [],
                         "num_filtered_prompts": 0,
+                        "scores_per_prompt": None,
                     }
                 )
                 continue
@@ -2251,6 +2361,7 @@ def data_preparation_thread(
                 "prompt_lengths": batch_stats.prompt_lengths,
                 "response_lengths": batch_stats.response_lengths,
                 "num_filtered_prompts": batch_stats.filtered_prompts,
+                "scores_per_prompt": torch.tensor(scores_per_prompt, dtype=torch.float32),
             }
         )
 
@@ -2533,7 +2644,7 @@ def load_data_from_packing_thread(
         while True:
             if stop_event.is_set():
                 logger.warning("[Main Thread] Stop event detected while waiting for packed sequences")
-                return None, {}, num_total_tokens, 0, None, None, 0
+                return None, {}, num_total_tokens, 0, None, None, 0, None
             try:
                 # When running at 32k generation length, it typically takes 900s to generate data,
                 # so you might see this fire a bunch of times. That's normal!
@@ -2550,11 +2661,12 @@ def load_data_from_packing_thread(
         prompt_lengths = packed_data["prompt_lengths"]
         response_lengths = packed_data["response_lengths"]
         num_filtered_prompts = packed_data["num_filtered_prompts"]
+        scores_per_prompt = packed_data["scores_per_prompt"]
 
     data_thread_metrics["time/trainer_idling"] = timer.duration
     if B == 0:
         logger.warning("[Main Thread] 🤡 After packing, there is not enough data to train")
-        return None, data_thread_metrics, num_total_tokens, 0, None, None, 0
+        return None, data_thread_metrics, num_total_tokens, 0, None, None, 0, None
     return (
         collated_data,
         data_thread_metrics,
@@ -2563,6 +2675,7 @@ def load_data_from_packing_thread(
         prompt_lengths,
         response_lengths,
         num_filtered_prompts,
+        scores_per_prompt,
     )
 
 
@@ -3148,7 +3261,13 @@ def run_training(
             prompt_lengths,
             response_lengths,
             num_filtered_prompts,
+            scores_per_prompt,
         ) = load_data_from_packing_thread(packed_sequences_Q, num_total_tokens, stop_event, health_check_fn)
+
+        # Inject scores_per_prompt into each worker's collated_data so train() can access it
+        if collated_data is not None:
+            for worker_data in collated_data:
+                worker_data["scores_per_prompt"] = scores_per_prompt
 
         if (
             training_step % args.local_eval_every == 0
